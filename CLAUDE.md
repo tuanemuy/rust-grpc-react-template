@@ -45,7 +45,8 @@ project-root/
 │   ├── app/
 │   │   ├── gen/                        # Auto-generated from proto (do not edit)
 │   │   ├── lib/
-│   │   │   └── grpc-client.ts
+│   │   │   ├── grpc-client.ts
+│   │   │   └── grpc-error.ts
 │   │   ├── routes/
 │   │   ├── components/
 │   │   │   ├── ui/                     # shadcn/ui primitives
@@ -83,7 +84,7 @@ crates/domain/src/
 ├── lib.rs
 ├── common/
 │   ├── mod.rs
-│   └── error.rs                        # BusinessRuleError
+│   └── error.rs                        # DomainError
 └── {domain}/
     ├── mod.rs
     ├── entity.rs                       # Domain entities
@@ -123,28 +124,36 @@ impl User {
 
 #### Value Object
 
-A value object is a validated, immutable wrapper. Construction enforces invariants and returns `Result`.
+A value object is a validated, immutable wrapper. Construction enforces invariants and returns `Result`. Implement `AsRef<str>` and `Display` to avoid repetitive `as_str()` boilerplate across value objects.
 
 ```rust
-use crate::common::error::BusinessRuleError;
+use crate::common::error::DomainError;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Email(String);
 
 impl Email {
-    pub fn new(value: impl Into<String>) -> Result<Self, BusinessRuleError> {
+    pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
         let value = value.into();
         if !value.contains('@') || value.len() > 254 {
-            return Err(BusinessRuleError {
+            return Err(DomainError::BusinessRule {
                 code: "INVALID_EMAIL".into(),
                 message: "Email must contain @ and be at most 254 characters".into(),
             });
         }
         Ok(Self(value))
     }
+}
 
-    pub fn as_str(&self) -> &str {
+impl AsRef<str> for Email {
+    fn as_ref(&self) -> &str {
         &self.0
+    }
+}
+
+impl std::fmt::Display for Email {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
     }
 }
 ```
@@ -155,38 +164,43 @@ A port is a `trait` that defines the interface the domain requires from infrastr
 
 ```rust
 use crate::user::entity::User;
-use crate::common::error::BusinessRuleError;
+use crate::common::error::DomainError;
 
 #[async_trait::async_trait]
 pub trait UserRepository: Send + Sync {
-    async fn find_by_id(&self, id: &str) -> Result<Option<User>, BusinessRuleError>;
+    async fn find_by_id(&self, id: &str) -> Result<Option<User>, DomainError>;
     async fn find_all(
         &self,
         page_size: i32,
         page_token: &str,
-    ) -> Result<(Vec<User>, Option<String>), BusinessRuleError>;
-    async fn save(&self, user: &User) -> Result<(), BusinessRuleError>;
+    ) -> Result<(Vec<User>, Option<String>), DomainError>;
+    async fn save(&self, user: &User) -> Result<(), DomainError>;
 }
 ```
 
-#### BusinessRuleError
+#### DomainError
 
-The single error type for domain-level violations.
+The domain error enum distinguishes business rule violations from infrastructure failures. This prevents semantic confusion where a DB connection timeout is reported as a "business rule error".
 
 ```rust
 #[derive(Debug, Clone)]
-pub struct BusinessRuleError {
-    pub code: String,
-    pub message: String,
+pub enum DomainError {
+    /// Invariant or business rule violation (e.g., invalid email format, duplicate name)
+    BusinessRule { code: String, message: String },
+    /// Infrastructure failure surfaced through a port (e.g., DB timeout, network error)
+    Infrastructure { code: String, message: String },
 }
 
-impl std::fmt::Display for BusinessRuleError {
+impl std::fmt::Display for DomainError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "[{}] {}", self.code, self.message)
+        match self {
+            Self::BusinessRule { code, message } => write!(f, "[{}] {}", code, message),
+            Self::Infrastructure { code, message } => write!(f, "[{}] {}", code, message),
+        }
     }
 }
 
-impl std::error::Error for BusinessRuleError {}
+impl std::error::Error for DomainError {}
 ```
 
 ### Application Layer (`crates/application/`)
@@ -204,10 +218,11 @@ crates/application/src/
 
 #### Application Service
 
-A use case function. It receives its dependencies as trait references — no global state, no `self`.
+A use case function. It receives its dependencies as trait references — no global state, no `self`. When transactional consistency is needed (e.g., entity save + outbox), accept `&dyn UnitOfWork`.
 
 ```rust
-use domain::user::{entity::User, ports::UserRepository, value_object::{Email, UserName}};
+use domain::user::{entity::User, value_object::{Email, UserName}};
+use domain::common::ports::UnitOfWork;
 use crate::error::AppError;
 
 pub struct CreateUserInput {
@@ -216,25 +231,28 @@ pub struct CreateUserInput {
 }
 
 pub async fn create_user(
-    repo: &dyn UserRepository,
+    uow: &dyn UnitOfWork,
     input: CreateUserInput,
 ) -> Result<User, AppError> {
     let name = UserName::new(input.name)?;
     let email = Email::new(input.email)?;
     let id = uuid::Uuid::new_v4().to_string();
     let user = User::new(id, name, email);
-    repo.save(&user).await?;
+
+    uow.user_repo().save(&user).await?;
+    uow.commit().await?;
+
     Ok(user)
 }
 ```
 
 #### AppError
 
-Application-level errors. `BusinessRuleError` is automatically converted via `From`.
+Application-level errors. `DomainError` is converted via a manual `From` impl that routes `BusinessRule` and `Infrastructure` to the appropriate `AppError` variants.
 
 ```rust
 use thiserror::Error;
-use domain::common::error::BusinessRuleError;
+use domain::common::error::DomainError;
 
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -257,7 +275,20 @@ pub enum AppError {
     System(String),
 
     #[error("Business rule violation: {0}")]
-    BusinessRule(#[from] BusinessRuleError),
+    BusinessRule(String),
+}
+
+impl From<DomainError> for AppError {
+    fn from(err: DomainError) -> Self {
+        match err {
+            DomainError::BusinessRule { code, message } => {
+                AppError::BusinessRule(format!("[{}] {}", code, message))
+            }
+            DomainError::Infrastructure { code, message } => {
+                AppError::System(format!("[{}] {}", code, message))
+            }
+        }
+    }
 }
 ```
 
@@ -275,10 +306,12 @@ crates/adapters/src/
 
 #### Repository Implementation
 
+Adapters use `DomainError::Infrastructure` for infrastructure failures (DB errors, network timeouts) and let `DomainError::BusinessRule` propagate naturally from value object construction.
+
 ```rust
 use async_trait::async_trait;
 use domain::user::{entity::User, ports::UserRepository, value_object::{Email, UserName}};
-use domain::common::error::BusinessRuleError;
+use domain::common::error::DomainError;
 use libsql::Connection;
 
 pub struct TursoUserRepository {
@@ -289,28 +322,32 @@ impl TursoUserRepository {
     pub fn new(conn: Connection) -> Self {
         Self { conn }
     }
+
+    fn db_err(e: impl std::fmt::Display) -> DomainError {
+        DomainError::Infrastructure {
+            code: "DB_ERROR".into(),
+            message: e.to_string(),
+        }
+    }
 }
 
 #[async_trait]
 impl UserRepository for TursoUserRepository {
-    async fn find_by_id(&self, id: &str) -> Result<Option<User>, BusinessRuleError> {
+    async fn find_by_id(&self, id: &str) -> Result<Option<User>, DomainError> {
         let mut rows = self.conn
             .query("SELECT id, name, email, created_at FROM users WHERE id = ?1", [id])
             .await
-            .map_err(|e| BusinessRuleError {
-                code: "DB_ERROR".into(),
-                message: e.to_string(),
-            })?;
+            .map_err(Self::db_err)?;
 
         match rows.next().await {
             Ok(Some(row)) => {
-                let id: String = row.get(0).unwrap();
-                let name = UserName::new(row.get::<String>(1).unwrap())?;
-                let email = Email::new(row.get::<String>(2).unwrap())?;
-                let created_at_str: String = row.get(3).unwrap();
+                let id: String = row.get(0).map_err(Self::db_err)?;
+                let name = UserName::new(row.get::<String>(1).map_err(Self::db_err)?)?;
+                let email = Email::new(row.get::<String>(2).map_err(Self::db_err)?)?;
+                let created_at_str: String = row.get(3).map_err(Self::db_err)?;
                 let created_at = chrono::DateTime::parse_from_rfc3339(&created_at_str)
                     .map(|dt| dt.with_timezone(&chrono::Utc))
-                    .unwrap_or_else(|_| chrono::Utc::now());
+                    .map_err(Self::db_err)?;
 
                 Ok(Some(User { id, name, email, created_at }))
             }
@@ -318,22 +355,19 @@ impl UserRepository for TursoUserRepository {
         }
     }
 
-    async fn save(&self, user: &User) -> Result<(), BusinessRuleError> {
+    async fn save(&self, user: &User) -> Result<(), DomainError> {
         self.conn
             .execute(
                 "INSERT INTO users (id, name, email, created_at) VALUES (?1, ?2, ?3, ?4)",
                 [
                     &user.id,
-                    user.name.as_str(),
-                    user.email.as_str(),
+                    user.name.as_ref(),
+                    user.email.as_ref(),
                     &user.created_at.to_rfc3339(),
                 ],
             )
             .await
-            .map_err(|e| BusinessRuleError {
-                code: "DB_ERROR".into(),
-                message: e.to_string(),
-            })?;
+            .map_err(Self::db_err)?;
         Ok(())
     }
 
@@ -341,14 +375,88 @@ impl UserRepository for TursoUserRepository {
         &self,
         page_size: i32,
         page_token: &str,
-    ) -> Result<(Vec<User>, Option<String>), BusinessRuleError> {
-        // cursor-based pagination implementation
-        todo!()
+    ) -> Result<(Vec<User>, Option<String>), DomainError> {
+        // Cursor strategy: Base64-encode "created_at|id" as the opaque page token.
+        // The cursor points to the last item of the previous page.
+        let (query, params): (&str, Vec<String>) = if page_token.is_empty() {
+            (
+                "SELECT id, name, email, created_at FROM users \
+                 ORDER BY created_at DESC, id DESC LIMIT ?1",
+                vec![(page_size + 1).to_string()],
+            )
+        } else {
+            let decoded = String::from_utf8(
+                base64::engine::general_purpose::STANDARD
+                    .decode(page_token)
+                    .map_err(|e| DomainError::BusinessRule {
+                        code: "INVALID_PAGE_TOKEN".into(),
+                        message: e.to_string(),
+                    })?,
+            )
+            .map_err(|e| DomainError::BusinessRule {
+                code: "INVALID_PAGE_TOKEN".into(),
+                message: e.to_string(),
+            })?;
+            let parts: Vec<&str> = decoded.splitn(2, '|').collect();
+            if parts.len() != 2 {
+                return Err(DomainError::BusinessRule {
+                    code: "INVALID_PAGE_TOKEN".into(),
+                    message: "Malformed cursor".into(),
+                });
+            }
+            (
+                "SELECT id, name, email, created_at FROM users \
+                 WHERE (created_at, id) < (?2, ?3) \
+                 ORDER BY created_at DESC, id DESC LIMIT ?1",
+                vec![
+                    (page_size + 1).to_string(),
+                    parts[0].to_string(),
+                    parts[1].to_string(),
+                ],
+            )
+        };
+
+        let mut rows = self.conn
+            .query(query, params.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+            .await
+            .map_err(Self::db_err)?;
+
+        let mut users = Vec::new();
+        while let Ok(Some(row)) = rows.next().await {
+            let id: String = row.get(0).map_err(Self::db_err)?;
+            let name = UserName::new(row.get::<String>(1).map_err(Self::db_err)?)?;
+            let email = Email::new(row.get::<String>(2).map_err(Self::db_err)?)?;
+            let created_at_str: String = row.get(3).map_err(Self::db_err)?;
+            let created_at = chrono::DateTime::parse_from_rfc3339(&created_at_str)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .map_err(Self::db_err)?;
+            users.push(User { id, name, email, created_at });
+        }
+
+        // If we fetched page_size + 1 rows, there is a next page
+        let next_token = if users.len() > page_size as usize {
+            users.truncate(page_size as usize);
+            let last = users.last().unwrap();
+            let cursor = format!("{}|{}", last.created_at.to_rfc3339(), last.id);
+            Some(base64::engine::general_purpose::STANDARD.encode(cursor))
+        } else {
+            None
+        };
+
+        Ok((users, next_token))
     }
 }
 ```
 
-Adapters catch external system exceptions and convert them into `BusinessRuleError` or `AppError`.
+#### Cursor-Based Pagination Strategy
+
+- **Cursor format**: `Base64("{created_at_rfc3339}|{id}")` — opaque to the client
+- **Ordering**: `ORDER BY created_at DESC, id DESC` (most recent first, tie-break by ID)
+- **Fetch N+1**: Request `page_size + 1` rows; if the extra row exists, a next page is available
+- **Stability**: Using `(created_at, id)` as the cursor ensures stable pagination even with concurrent inserts
+- **Timestamp generation**: Prefer DB-side `DEFAULT` clauses (e.g., `DEFAULT CURRENT_TIMESTAMP`) over app-side `Utc::now()` for `created_at`. This eliminates clock skew issues across multiple app instances that can cause pagination ordering inconsistencies
+
+Adapters use `DomainError::Infrastructure` for infrastructure failures and let `DomainError::BusinessRule` propagate from value object construction or invalid input.
 
 ### Server Layer (`crates/server/`)
 
@@ -376,7 +484,7 @@ pub fn to_status(err: AppError) -> Status {
         AppError::Validation(msg) => Status::invalid_argument(msg),
         AppError::Unauthenticated(msg) => Status::unauthenticated(msg),
         AppError::Forbidden(msg) => Status::permission_denied(msg),
-        AppError::BusinessRule(e) => Status::failed_precondition(e.to_string()),
+        AppError::BusinessRule(msg) => Status::failed_precondition(msg),
         AppError::System(msg) => Status::internal(msg),
     }
 }
@@ -390,8 +498,8 @@ Conversion functions live in the handler file, colocated with the handler that u
 fn to_pb_user(user: domain::user::entity::User) -> pb::User {
     pb::User {
         id: user.id,
-        name: user.name.as_str().to_string(),
-        email: user.email.as_str().to_string(),
+        name: user.name.to_string(),
+        email: user.email.to_string(),
         created_at: Some(prost_types::Timestamp {
             seconds: user.created_at.timestamp(),
             nanos: user.created_at.timestamp_subsec_nanos() as i32,
@@ -402,14 +510,16 @@ fn to_pb_user(user: domain::user::entity::User) -> pb::User {
 
 #### gRPC Handler
 
+Handlers hold `libsql::Database` (not `Connection`) to ensure thread safety. Each request creates a new `Connection` via `db.connect()`, which is lightweight for Turso's remote mode (HTTP-based).
+
 ```rust
 pub struct UserHandler {
-    repo: Arc<dyn UserRepository>,
+    db: libsql::Database,
 }
 
 impl UserHandler {
-    pub fn new(repo: Arc<dyn UserRepository>) -> Self {
-        Self { repo }
+    pub fn new(db: libsql::Database) -> Self {
+        Self { db }
     }
 }
 
@@ -419,13 +529,19 @@ impl UserService for UserHandler {
         &self,
         request: Request<CreateUserRequest>,
     ) -> Result<Response<CreateUserResponse>, Status> {
+        let conn = self.db.connect()
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let uow = TursoUnitOfWork::begin(&conn)
+            .await
+            .map_err(|e| to_status(AppError::from(e)))?;
+
         let req = request.into_inner();
         let input = application::user::create_user::CreateUserInput {
             name: req.name,
             email: req.email,
         };
         let user = application::user::create_user::create_user(
-            self.repo.as_ref(),
+            &uow,
             input,
         )
         .await
@@ -440,7 +556,7 @@ impl UserService for UserHandler {
 
 #### Entrypoint and DI Wiring
 
-Dependency injection is explicit in `main.rs`. Adapters are constructed and passed as `Arc<dyn Trait>` to handlers.
+Dependency injection is explicit in `main.rs`. `Database` is passed to handlers — each request creates its own `Connection` and `UnitOfWork`.
 
 ```rust
 #[tokio::main]
@@ -451,10 +567,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .build()
     .await?;
-    let conn = db.connect()?;
 
-    let user_repo = Arc::new(TursoUserRepository::new(conn));
-    let user_handler = UserHandler::new(user_repo);
+    // Database (not Connection) is passed to handlers for thread safety.
+    // Each request calls db.connect() to get its own Connection.
+    let user_handler = UserHandler::new(db.clone());
 
     Server::builder()
         .add_service(UserServiceServer::new(user_handler))
@@ -582,42 +698,70 @@ Generated files go to `frontend/app/gen/` and must not be manually edited.
 
 ### gRPC-Web Client
 
-The frontend communicates with the Rust backend via gRPC-Web through Envoy proxy. The client is configured once and shared across the application.
+The frontend communicates with the Rust backend via gRPC-Web through Envoy proxy. Because React Router v7 `loader`/`action` functions run on the server (SSR), the transport must be environment-aware: SSR can bypass Envoy and connect directly to the gRPC backend, while the browser must go through Envoy for gRPC-Web translation.
+
+The transport instance is created once at module level (singleton) so SSR requests reuse the same HTTP/2 connection instead of opening a new one per request. This is critical for performance under high load.
 
 ```typescript
 // frontend/app/lib/grpc-client.ts
 import { createClient } from "@connectrpc/connect";
 import { createGrpcWebTransport } from "@connectrpc/connect-web";
+import { createConnectTransport } from "@connectrpc/connect-node";
 import { UserService } from "~/gen/myapp/v1/user_connect";
 
-const transport = createGrpcWebTransport({
-  baseUrl: import.meta.env.VITE_GRPC_ENDPOINT ?? "http://localhost:8080",
-});
+// Singleton transport — reused across all SSR requests to avoid
+// per-request connection overhead.
+function createTransport() {
+  if (typeof window === "undefined") {
+    // SSR: connect directly to gRPC backend (no Envoy needed)
+    return createConnectTransport({
+      baseUrl: process.env.GRPC_ENDPOINT ?? "http://localhost:50051",
+      httpVersion: "2",
+    });
+  }
+  // Browser: go through Envoy (gRPC-Web → gRPC translation)
+  return createGrpcWebTransport({
+    baseUrl: import.meta.env.VITE_GRPC_ENDPOINT ?? "http://localhost:8080",
+  });
+}
+
+const transport = createTransport();
 
 export const userClient = createClient(UserService, transport);
 ```
 
+> **Note**: `@connectrpc/connect-node` is a server-only dependency. It must be added to `package.json` and will be tree-shaken from the browser bundle by the bundler. The module-level `transport` singleton ensures HTTP/2 connection reuse during SSR — do not create transports inside `loader`/`action` functions.
+
 ### Routes and Server Functions
 
-React Router v7 `loader` and `action` call the gRPC client.
+React Router v7 `loader` and `action` call the gRPC client. All gRPC calls are wrapped with `handleGrpcError` for consistent error handling.
 
 ```typescript
 // frontend/app/routes/users.tsx
 import type { Route } from "./+types/users";
 import { userClient } from "~/lib/grpc-client";
+import { handleGrpcError } from "~/lib/grpc-error";
 
 export async function loader({ request }: Route.LoaderArgs) {
-  const { users } = await userClient.listUsers({ pageSize: 20 });
-  return { users };
+  try {
+    const { users } = await userClient.listUsers({ pageSize: 20 });
+    return { users };
+  } catch (err) {
+    return handleGrpcError(err);
+  }
 }
 
 export async function action({ request }: Route.ActionArgs) {
   const formData = await request.formData();
-  const { user } = await userClient.createUser({
-    name: formData.get("name") as string,
-    email: formData.get("email") as string,
-  });
-  return { user };
+  try {
+    const { user } = await userClient.createUser({
+      name: formData.get("name") as string,
+      email: formData.get("email") as string,
+    });
+    return { user };
+  } catch (err) {
+    return handleGrpcError(err);
+  }
 }
 
 export default function UsersPage({ loaderData }: Route.ComponentProps) {
@@ -639,28 +783,55 @@ export default function UsersPage({ loaderData }: Route.ComponentProps) {
 
 ### Error Handling in the Frontend
 
-gRPC status codes are caught and converted into user-facing responses.
+gRPC errors are handled through a shared `handleGrpcError` utility that enforces consistent error mapping across all routes. The utility distinguishes between page-level errors (delegated to React Router's `ErrorBoundary` via `throw new Response`) and inline errors (returned as data for in-component display).
+
+| gRPC Code | Action | Reason |
+|---|---|---|
+| `NotFound`, `Unauthenticated`, `PermissionDenied` | `throw new Response()` → ErrorBoundary | Page-level errors requiring a dedicated error screen |
+| `InvalidArgument`, `FailedPrecondition`, `AlreadyExists` | `return { error }` → component | Validation/business rule violations displayed inline |
+| `Internal`, `Unavailable`, others | `throw new Response("...", { status: 500 })` → ErrorBoundary | System errors prompting user to retry |
 
 ```typescript
+// frontend/app/lib/grpc-error.ts
 import { ConnectError, Code } from "@connectrpc/connect";
 
-try {
-  const { user } = await userClient.getUser({ id });
-  return { user };
-} catch (err) {
-  if (err instanceof ConnectError) {
-    switch (err.code) {
-      case Code.NotFound:
-        throw new Response("Not Found", { status: 404 });
-      case Code.InvalidArgument:
-        return { error: err.message };
-      case Code.Unauthenticated:
-        throw new Response("Unauthorized", { status: 401 });
-      default:
-        throw new Response("Internal Server Error", { status: 500 });
-    }
+/** Handles gRPC errors consistently across all routes.
+ *  Page-level errors throw a Response (caught by ErrorBoundary).
+ *  Validation errors return an object for inline display. */
+export function handleGrpcError(err: unknown): { error: string } {
+  if (!(err instanceof ConnectError)) {
+    throw err;
   }
-  throw err;
+
+  switch (err.code) {
+    case Code.NotFound:
+      throw new Response("Not Found", { status: 404 });
+    case Code.Unauthenticated:
+      throw new Response("Unauthorized", { status: 401 });
+    case Code.PermissionDenied:
+      throw new Response("Forbidden", { status: 403 });
+    case Code.InvalidArgument:
+    case Code.FailedPrecondition:
+    case Code.AlreadyExists:
+      return { error: err.message };
+    default:
+      throw new Response("Internal Server Error", { status: 500 });
+  }
+}
+```
+
+Usage in routes:
+
+```typescript
+import { handleGrpcError } from "~/lib/grpc-error";
+
+export async function loader({ params }: Route.LoaderArgs) {
+  try {
+    const { user } = await userClient.getUser({ id: params.id });
+    return { user };
+  } catch (err) {
+    return handleGrpcError(err);
+  }
 }
 ```
 
@@ -682,64 +853,204 @@ Errors are values. The Rust backend never panics in business logic. Each layer d
 
 | Layer       | Error Type           | Mechanism                                    |
 | ----------- | -------------------- | -------------------------------------------- |
-| Domain      | `BusinessRuleError`  | Return `Err(BusinessRuleError { code, msg })` |
-| Application | `AppError`           | Return `Err(AppError::*)`, auto-converts from `BusinessRuleError` via `From` |
-| Adapter     | `BusinessRuleError`  | Catch infrastructure exceptions, wrap as `BusinessRuleError` |
+| Domain      | `DomainError`        | `BusinessRule { code, msg }` for invariant violations |
+| Adapter     | `DomainError`        | `Infrastructure { code, msg }` for DB/network failures; `BusinessRule` propagates from value objects |
+| Application | `AppError`           | `From<DomainError>`: `BusinessRule` → `AppError::BusinessRule`, `Infrastructure` → `AppError::System` |
 | Server      | `tonic::Status`      | Convert `AppError` → `Status` in handler      |
-| Frontend    | `ConnectError`       | Catch `ConnectError`, map `Code` → HTTP status or form error |
+| Frontend    | `ConnectError`       | `handleGrpcError()`: page errors → `throw Response` (ErrorBoundary), validation → `return { error }` (inline) |
 
 ### Error Flow
 
 ```
-Domain (BusinessRuleError)
-  ↓  #[from]
-Application (AppError)
+Domain (DomainError::BusinessRule)
+  ↓
+Adapter (DomainError::Infrastructure for infra, BusinessRule propagates)
+  ↓  From<DomainError>
+Application (AppError — BusinessRule or System)
   ↓  to_status()
 Server (tonic::Status)
   ↓  gRPC-Web
-Frontend (ConnectError → HTTP Response or UI error)
+Frontend (ConnectError → handleGrpcError() → Response throw or inline error)
 ```
 
 ---
 
 ## Event Handling (Outbox Pattern)
 
-Ensures consistency between entity changes and event publishing.
+Ensures consistency between entity changes and event publishing. The entity mutation and outbox insert must happen in the **same transaction** — without this guarantee, the outbox pattern provides no benefit.
 
-### Port
+### UnitOfWork Port
+
+A `UnitOfWork` trait provides transactional access to all repositories and explicit `commit()`/`rollback()` control. This replaces the previous `TransactionManager` + `TransactionContext` split, which added unnecessary complexity from lifetime and trait object constraints without practical benefit.
+
+**Domain layer (port definition):**
 
 ```rust
 // crates/domain/src/common/ports.rs
 #[async_trait::async_trait]
-pub trait OutboxRepository: Send + Sync {
-    async fn store(&self, event: OutboxEvent) -> Result<(), BusinessRuleError>;
-    async fn fetch_pending(&self, batch_size: i32) -> Result<Vec<OutboxEvent>, BusinessRuleError>;
-    async fn mark_published(&self, event_id: &str) -> Result<(), BusinessRuleError>;
+pub trait UnitOfWork: Send + Sync {
+    fn user_repo(&self) -> &dyn UserRepository;
+    fn outbox_repo(&self) -> &dyn OutboxRepository;
+    // Add new repository accessors here as domains grow
+    async fn commit(&self) -> Result<(), DomainError>;
+    async fn rollback(&self) -> Result<(), DomainError>;
+}
+```
+
+**Adapter layer (implementation):**
+
+`Transaction` is shared across repositories via `Arc`. Each repository receives an `Arc<libsql::Transaction>` at construction time, avoiding self-referential lifetime issues. Since `Transaction` methods (`execute`, `query`) take `&self`, no `Mutex` is needed.
+
+```rust
+// crates/adapters/src/turso/unit_of_work.rs
+use std::sync::Arc;
+
+pub struct TursoUnitOfWork {
+    tx: Arc<libsql::Transaction>,
+    user_repo: TursoUserRepository,
+    outbox_repo: TursoOutboxRepository,
+}
+
+impl TursoUnitOfWork {
+    pub async fn begin(conn: &Connection) -> Result<Self, DomainError> {
+        let tx = Arc::new(
+            conn.transaction().await.map_err(|e| DomainError::Infrastructure {
+                code: "TX_BEGIN_ERROR".into(),
+                message: e.to_string(),
+            })?
+        );
+        Ok(Self {
+            user_repo: TursoUserRepository::new(Arc::clone(&tx)),
+            outbox_repo: TursoOutboxRepository::new(Arc::clone(&tx)),
+            tx,
+        })
+    }
+}
+
+#[async_trait]
+impl UnitOfWork for TursoUnitOfWork {
+    fn user_repo(&self) -> &dyn UserRepository {
+        &self.user_repo
+    }
+    fn outbox_repo(&self) -> &dyn OutboxRepository {
+        &self.outbox_repo
+    }
+    async fn commit(&self) -> Result<(), DomainError> {
+        self.tx.commit().await.map_err(|e| DomainError::Infrastructure {
+            code: "TX_COMMIT_ERROR".into(),
+            message: e.to_string(),
+        })
+    }
+    async fn rollback(&self) -> Result<(), DomainError> {
+        self.tx.rollback().await.map_err(|e| DomainError::Infrastructure {
+            code: "TX_ROLLBACK_ERROR".into(),
+            message: e.to_string(),
+        })
+    }
+}
+```
+
+> **Note**: Repositories used inside `UnitOfWork` hold `Arc<libsql::Transaction>`, while standalone repositories (for read-only queries outside transactions) hold `Connection` directly. If `Transaction::commit()` consumes `self`, wrap the transaction in `Option<Arc<Transaction>>` and `take()` it on commit.
+
+### Use Case with Transactional Outbox
+
+The entity save and outbox store happen within a single transaction scope. The `UnitOfWork` makes this flat and readable — no `Box::pin` or closure gymnastics needed.
+
+```rust
+// crates/application/src/user/create_user.rs
+pub async fn create_user(
+    uow: &dyn UnitOfWork,
+    input: CreateUserInput,
+) -> Result<User, AppError> {
+    let name = UserName::new(input.name)?;
+    let email = Email::new(input.email)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let user = User::new(id, name, email);
+
+    uow.user_repo().save(&user).await?;
+    uow.outbox_repo()
+        .store(OutboxEvent::user_created(&user))
+        .await?;
+    uow.commit().await?;
+
+    Ok(user)
 }
 ```
 
 ### Event Relay Worker
 
-Runs as a `tokio::spawn` background task that polls unpublished events and forwards them.
+Runs as a `tokio::spawn` background task that polls unpublished events and forwards them. Publish failures use a max retry count; events exceeding the limit are logged as dead letters to prevent indefinite retention.
+
+When a batch returns full (`BATCH_SIZE` items), the worker immediately re-polls without waiting — this prevents delay accumulation under high event throughput. The fixed interval only applies when the queue is near-empty.
 
 ```rust
 // crates/application/src/workers/event_relay_worker.rs
+const MAX_RETRIES: i32 = 5;
+const BATCH_SIZE: i32 = 100;
+
 pub async fn run_event_relay(
     outbox: Arc<dyn OutboxRepository>,
     publisher: Arc<dyn EventPublisher>,
     interval: std::time::Duration,
 ) {
-    let mut ticker = tokio::time::interval(interval);
     loop {
-        ticker.tick().await;
-        if let Ok(events) = outbox.fetch_pending(100).await {
-            for event in events {
-                if publisher.publish(&event).await.is_ok() {
+        let events = match outbox.fetch_pending(BATCH_SIZE).await {
+            Ok(events) => events,
+            Err(e) => {
+                tracing::error!(error = %e, "Failed to fetch pending events");
+                tokio::time::sleep(interval).await;
+                continue;
+            }
+        };
+
+        let batch_was_full = events.len() >= BATCH_SIZE as usize;
+
+        for event in events {
+            if event.retry_count >= MAX_RETRIES {
+                tracing::error!(
+                    event_id = %event.id,
+                    event_type = %event.event_type,
+                    "Dead letter: event exceeded max retries, skipping"
+                );
+                let _ = outbox.mark_dead_letter(&event.id).await;
+                continue;
+            }
+
+            match publisher.publish(&event).await {
+                Ok(()) => {
                     let _ = outbox.mark_published(&event.id).await;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        event_id = %event.id,
+                        retry_count = event.retry_count,
+                        error = %e,
+                        "Publish failed, will retry"
+                    );
+                    let _ = outbox.increment_retry(&event.id).await;
                 }
             }
         }
+
+        if !batch_was_full {
+            // Queue is near-empty — wait before next poll
+            tokio::time::sleep(interval).await;
+        }
+        // If batch was full, immediately re-poll to drain the queue
     }
+}
+```
+
+The `OutboxRepository` port must support retry tracking:
+
+```rust
+#[async_trait::async_trait]
+pub trait OutboxRepository: Send + Sync {
+    async fn store(&self, event: OutboxEvent) -> Result<(), DomainError>;
+    async fn fetch_pending(&self, batch_size: i32) -> Result<Vec<OutboxEvent>, DomainError>;
+    async fn mark_published(&self, event_id: &str) -> Result<(), DomainError>;
+    async fn increment_retry(&self, event_id: &str) -> Result<(), DomainError>;
+    async fn mark_dead_letter(&self, event_id: &str) -> Result<(), DomainError>;
 }
 ```
 
@@ -895,12 +1206,16 @@ pnpm lint:fix && pnpm format && pnpm typecheck
 #[cfg(test)]
 mod tests {
     use super::*;
+    use domain::common::error::DomainError;
 
     #[test]
     fn email_rejects_missing_at_sign() {
         let result = Email::new("invalid");
         assert!(result.is_err());
-        assert_eq!(result.unwrap_err().code, "INVALID_EMAIL");
+        match result.unwrap_err() {
+            DomainError::BusinessRule { code, .. } => assert_eq!(code, "INVALID_EMAIL"),
+            other => panic!("Expected BusinessRule, got {:?}", other),
+        }
     }
 
     #[test]
@@ -917,6 +1232,7 @@ mod tests {
 mod tests {
     use super::*;
     use domain::user::ports::UserRepository;
+    use domain::common::error::DomainError;
     use std::sync::Mutex;
 
     struct MockUserRepo {
@@ -925,7 +1241,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl UserRepository for MockUserRepo {
-        async fn save(&self, user: &User) -> Result<(), BusinessRuleError> {
+        async fn save(&self, user: &User) -> Result<(), DomainError> {
             self.users.lock().unwrap().push(user.clone());
             Ok(())
         }
@@ -981,6 +1297,7 @@ mod tests {
 | `chrono`       | Date/time types             | domain          |
 | `uuid`         | ID generation               | application     |
 | `libsql`       | Turso/SQLite driver         | adapters        |
+| `base64`       | Cursor encoding/decoding    | adapters        |
 
 ### Frontend (npm)
 
@@ -988,6 +1305,7 @@ mod tests {
 | ------------------------------ | -------------------------- |
 | `@connectrpc/connect`          | Connect/gRPC-Web client    |
 | `@connectrpc/connect-web`      | Browser transport          |
+| `@connectrpc/connect-node`     | Node.js transport (SSR)    |
 | `@bufbuild/protobuf`           | Protobuf runtime           |
 | `@bufbuild/buf` (dev)          | Proto management CLI        |
 | `@bufbuild/protoc-gen-es` (dev)| Message code gen           |
